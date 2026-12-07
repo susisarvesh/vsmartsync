@@ -56,23 +56,50 @@ pub fn run() {
             let gate = domains::enrollments::DeviceEnrollmentGate::clone(
                 &app.state::<domains::enrollments::DeviceEnrollmentGate>(),
             );
+            let poll_runtime = runtime.clone();
+            let poll_gate = gate.clone();
+            let poll_matrix = matrix_runtime.clone();
+            let poll_interval = workload.interval;
             tauri::async_runtime::spawn(async move {
                 loop {
                     let started = std::time::Instant::now();
-                    if let Some(matrix) = matrix_runtime.adapter() {
-                        domains::events::poll_active_devices(&runtime, &gate, &matrix, &tracker)
-                            .await;
+                    if let Some(matrix) = poll_matrix.adapter() {
+                        domains::events::poll_active_devices(
+                            &poll_runtime,
+                            &poll_gate,
+                            &matrix,
+                            &tracker,
+                        )
+                        .await;
                     } else {
                         tracing::warn!(
                             "access event poll skipped because the matrix client could not start"
                         );
                     }
-                    let pause = common::wait_after_cycle(workload.interval, started.elapsed());
+                    let pause = common::wait_after_cycle(poll_interval, started.elapsed());
                     if !pause.is_zero() {
                         tokio::time::sleep(pause).await;
                     }
                 }
             });
+            let (shutdown, shutdown_rx) = domains::synchronization::shutdown_channel();
+            app.manage(shutdown);
+            if let Some(matrix) = matrix_runtime.adapter() {
+                let worker_config = domains::synchronization::SyncWorkerConfig::recommended()
+                    .with_concurrency(workload.concurrency);
+                tauri::async_runtime::spawn(async move {
+                    domains::synchronization::run_sync_worker(
+                        runtime,
+                        gate,
+                        matrix,
+                        worker_config,
+                        shutdown_rx,
+                    )
+                    .await;
+                });
+            } else {
+                tracing::warn!("sync worker skipped because the matrix client could not start");
+            }
 
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Regular);
@@ -91,6 +118,7 @@ pub fn run() {
             commands::import_users,
             commands::register_user,
             commands::list_users,
+            commands::get_user_face_photo,
             commands::update_user,
             commands::activate_user,
             commands::deactivate_user,
@@ -100,6 +128,7 @@ pub fn run() {
             commands::assign_user_device,
             commands::remove_user_device,
             commands::sync_assigned_users,
+            commands::retry_sync_job,
             commands::scan_matrix_devices,
             commands::create_device,
             commands::list_devices,

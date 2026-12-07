@@ -5,7 +5,8 @@
 //!
 //! **Implemented:** Client foundation (`Response-Code`), connectivity probe,
 //! Adapter `set_user`, `set_pin`, enrollment capability reads, `enroll_user`,
-//! `credential?action=get` for card fields, direct `card-read-write?action=read`,
+//! `credential?action=get` for card fields and the type-6 face display image,
+//! direct `card-read-write?action=read`,
 //! read-only `smart-card-format?action=get`, and read-only
 //! `internal-card-format?action=get`.
 //!
@@ -21,7 +22,8 @@ pub(crate) mod events;
 pub mod models;
 
 pub use adapter::{
-    FoundMatrixDevice, MatrixAdapter, MatrixAdapterError, MatrixProbeError, SetUserParams,
+    FoundMatrixDevice, MatrixAdapter, MatrixAdapterError, MatrixProbeError, SetPinParams,
+    SetUserParams,
 };
 
 /// Process-wide Matrix HTTP client.

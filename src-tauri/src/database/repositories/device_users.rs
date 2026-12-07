@@ -2,8 +2,10 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::database::models::DeviceUserRecord;
+use crate::database::repositories::users::{require_provision_lease, MatrixOperationLeaseError};
 use crate::database::{DatabaseError, DbPool};
 
+#[derive(Clone)]
 pub struct DeviceUserRepository {
     pool: DbPool,
 }
@@ -351,6 +353,102 @@ impl DeviceUserRepository {
         .map_err(DatabaseError::Query)
     }
 
+    /// Set `provisioned_at` only while this provision generation still owns the user.
+    ///
+    /// The user, enrollments, and matching jobs are locked before the update.
+    /// The lease columns are not changed. A mismatch leaves `provisioned_at` as it was.
+    pub async fn mark_provisioned_for_provision_lease(
+        &self,
+        user_id: Uuid,
+        mapping_id: Uuid,
+        generation: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(), MatrixOperationLeaseError> {
+        let mut tx = self.pool.begin().await.map_err(lease_database)?;
+        if let Err(error) = require_provision_lease(&mut tx, user_id, generation).await {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+        let updated = sqlx::query(
+            r#"
+            UPDATE device_users
+            SET provisioned_at = COALESCE(provisioned_at, $3),
+                updated_at = $3
+            WHERE id = $1 AND user_id = $2
+            "#,
+        )
+        .bind(mapping_id)
+        .bind(user_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(lease_database)?;
+        if updated.rows_affected() == 0 {
+            let _ = tx.rollback().await;
+            return Err(MatrixOperationLeaseError::NotFound);
+        }
+        tx.commit().await.map_err(lease_database)
+    }
+
+    /// Record `provisioned_at` and `set_user` success while this generation owns the user.
+    ///
+    /// The lease check and both writes commit together. `Ok(false)` means the
+    /// mapping was updated and the claim no longer matches, so the job row was
+    /// left unchanged. A stale generation writes neither row.
+    pub async fn complete_set_user_for_provision_lease(
+        &self,
+        user_id: Uuid,
+        mapping_id: Uuid,
+        job_id: Uuid,
+        claim_generation: i64,
+        lease_generation: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, MatrixOperationLeaseError> {
+        let mut tx = self.pool.begin().await.map_err(lease_database)?;
+        if let Err(error) = require_provision_lease(&mut tx, user_id, lease_generation).await {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+        let updated = sqlx::query(
+            r#"
+            UPDATE device_users
+            SET provisioned_at = COALESCE(provisioned_at, $3),
+                updated_at = $3
+            WHERE id = $1 AND user_id = $2
+            "#,
+        )
+        .bind(mapping_id)
+        .bind(user_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(lease_database)?;
+        if updated.rows_affected() == 0 {
+            let _ = tx.rollback().await;
+            return Err(MatrixOperationLeaseError::NotFound);
+        }
+        let job = sqlx::query(
+            r#"
+            UPDATE sync_jobs
+            SET status = 'succeeded',
+                finished_at = $3,
+                claimed_at = NULL,
+                last_error_code = NULL,
+                next_attempt_at = NULL,
+                updated_at = $3
+            WHERE id = $1 AND status = 'claimed' AND claim_generation = $2
+            "#,
+        )
+        .bind(job_id)
+        .bind(claim_generation)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(lease_database)?;
+        tx.commit().await.map_err(lease_database)?;
+        Ok(job.rows_affected() == 1)
+    }
+
     pub async fn list_for_user(
         &self,
         user_id: Uuid,
@@ -379,6 +477,10 @@ impl DeviceUserRepository {
             .map_err(DatabaseError::Query)?;
         Ok(())
     }
+}
+
+fn lease_database(error: sqlx::Error) -> MatrixOperationLeaseError {
+    MatrixOperationLeaseError::Database(DatabaseError::Query(error))
 }
 
 /// `VS` + zero-padded decimal sequence, max 15 characters total.

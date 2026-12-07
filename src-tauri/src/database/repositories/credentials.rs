@@ -13,6 +13,7 @@ pub struct CredentialListQuery {
     pub status: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct CredentialRepository {
     pool: DbPool,
 }
@@ -70,6 +71,34 @@ impl CredentialRepository {
         )
         .bind(id)
         .fetch_optional(&self.pool)
+        .await
+        .map_err(DatabaseError::Query)
+    }
+
+    pub async fn find_by_ids(&self, ids: &[Uuid]) -> Result<Vec<CredentialRecord>, DatabaseError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as::<_, CredentialRecord>(
+            r#"
+            SELECT
+                c.id,
+                c.user_id,
+                u.username AS user_name,
+                c.type,
+                c.display_hint,
+                c.card_type,
+                c.identifier_type,
+                c.status,
+                c.created_at,
+                c.updated_at
+            FROM credentials c
+            INNER JOIN users u ON u.id = c.user_id
+            WHERE c.id = ANY($1)
+            "#,
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
         .await
         .map_err(DatabaseError::Query)
     }

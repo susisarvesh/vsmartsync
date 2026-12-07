@@ -2,7 +2,8 @@
 //!
 //! `TEST_DATABASE_URL` is the only accepted target. The name must end with
 //! `_test` and must differ from the application database. Cleanup deletes only
-//! the user and device ids the test registered.
+//! rows for the user and device ids the test registered. `sync_jobs` is
+//! deleted before those parents because its foreign keys restrict deletion.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -135,6 +136,7 @@ impl IsolatedDatabase {
         // mentions $2 without $1 is rejected by PostgreSQL, which previously
         // left tracked devices behind.
         let paired = [
+            "DELETE FROM sync_jobs WHERE user_id = ANY($1) OR device_id = ANY($2)",
             "DELETE FROM enrollment_sessions WHERE user_id = ANY($1) OR device_id = ANY($2)",
             "DELETE FROM enrollments WHERE user_id = ANY($1) OR device_id = ANY($2)",
             "DELETE FROM device_users WHERE user_id = ANY($1) OR device_id = ANY($2)",

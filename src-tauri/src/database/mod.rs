@@ -6,10 +6,10 @@
 
 mod config;
 mod pool;
-mod setup;
 #[cfg(test)]
 mod reader_burst;
 mod runtime;
+mod setup;
 mod test_isolation;
 
 pub use config::{DatabaseConfig, DatabaseConfigError, PublicDatabaseTarget};

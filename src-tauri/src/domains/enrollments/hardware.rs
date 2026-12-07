@@ -1,17 +1,28 @@
 #![allow(clippy::too_many_arguments)]
 //! Start enrollment on a COSEC device after a documented capability check.
 //!
-//! Order: device configuration, create the user on the device, `enrolluser`,
-//! confirm the count increased, then store the user–credential–device link.
-//! Template bytes are not downloaded. Card numbers are encrypted at rest.
+//! Order: refuse a competing `set_user` job, acquire the provision lease, then
+//! create the user on the device when no provisioned mapping already accounts
+//! for that write, `enrolluser`, confirm the count increased, and store the
+//! user–credential–device link only while that lease generation still matches.
+//! The lease covers `users?action=set`, `enrolluser?action=enroll`, reader
+//! configuration, and `enable-fr`. Before each of those writes after the
+//! first, the same provision generation is renewed. Renewal cannot cancel a
+//! request the device has already accepted. The capability read before this
+//! sequence is three `action=get` documents and does not change device state.
+//! The face template is not downloaded. A JPEG or PNG display picture may be
+//! saved on the person after a face enrollment. Card numbers are encrypted at rest.
 //!
 //! Guide v28 response code 16 means the reader is in another menu and will not
 //! accept a command. While that screen is up, this module does not send another
 //! request, so a card or face can be stored on the user.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{Duration, Utc};
+use tokio::sync::Barrier;
 use uuid::Uuid;
 
 /// Guide v28: enrollment was refused because the reader is in another menu.
@@ -21,12 +32,113 @@ const CAPTURE_QUIET_SECS: u64 = 12;
 /// A card reader leaves enrollment if another request arrives before the tap.
 /// This pause is the time the person has to hold the card on the reader.
 const CARD_PRESENT_QUIET_SECS: u64 = 60;
+/// Held across one capture sequence. An enroll request can take 90 seconds and
+/// a card pause is 60 seconds, so a two-step capture can outlive five minutes.
+/// Expiry does not cancel an in-flight request. A newer generation can acquire,
+/// and this capture must not commit success or release that generation.
+const CAPTURE_LEASE: Duration = Duration::minutes(5);
+
+/// Pauses around the capture lease. Production passes `None`.
+#[derive(Clone)]
+pub(super) struct CaptureLeaseGate {
+    acquired_arrived: Arc<Barrier>,
+    acquired_release: Arc<Barrier>,
+    before_provision_arrived: Arc<Barrier>,
+    before_provision_release: Arc<Barrier>,
+    after_first_write_arrived: Arc<Barrier>,
+    after_first_write_release: Arc<Barrier>,
+    before_release_arrived: Arc<Barrier>,
+    before_release_release: Arc<Barrier>,
+    fail_acquire: Arc<AtomicBool>,
+    fail_validation: Arc<AtomicBool>,
+    fail_renew: Arc<AtomicBool>,
+}
+
+impl CaptureLeaseGate {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn new() -> Self {
+        Self {
+            acquired_arrived: Arc::new(Barrier::new(2)),
+            acquired_release: Arc::new(Barrier::new(2)),
+            before_provision_arrived: Arc::new(Barrier::new(2)),
+            before_provision_release: Arc::new(Barrier::new(2)),
+            after_first_write_arrived: Arc::new(Barrier::new(2)),
+            after_first_write_release: Arc::new(Barrier::new(2)),
+            before_release_arrived: Arc::new(Barrier::new(2)),
+            before_release_release: Arc::new(Barrier::new(2)),
+            fail_acquire: Arc::new(AtomicBool::new(false)),
+            fail_validation: Arc::new(AtomicBool::new(false)),
+            fail_renew: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn fail_renew(&self) {
+        self.fail_renew.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn fail_acquire(&self) {
+        self.fail_acquire.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn fail_validation(&self) {
+        self.fail_validation.store(true, Ordering::Relaxed);
+    }
+
+    fn acquire_fails(&self) -> bool {
+        self.fail_acquire.load(Ordering::Relaxed)
+    }
+
+    fn validation_fails(&self) -> bool {
+        self.fail_validation.load(Ordering::Relaxed)
+    }
+
+    fn renew_fails(&self) -> bool {
+        self.fail_renew.load(Ordering::Relaxed)
+    }
+
+    pub(super) async fn arrive_acquired(&self) {
+        self.acquired_arrived.wait().await;
+    }
+
+    pub(super) async fn release_acquired(&self) {
+        self.acquired_release.wait().await;
+    }
+
+    pub(super) async fn arrive_before_provision(&self) {
+        self.before_provision_arrived.wait().await;
+    }
+
+    pub(super) async fn release_before_provision(&self) {
+        self.before_provision_release.wait().await;
+    }
+
+    pub(super) async fn arrive_after_first_write(&self) {
+        self.after_first_write_arrived.wait().await;
+    }
+
+    pub(super) async fn release_after_first_write(&self) {
+        self.after_first_write_release.wait().await;
+    }
+
+    pub(super) async fn arrive_before_release(&self) {
+        self.before_release_arrived.wait().await;
+    }
+
+    pub(super) async fn release_before_release(&self) {
+        self.before_release_release.wait().await;
+    }
+}
 
 use crate::common::{DevicePasswordVault, SecretError, SecretVault};
 use crate::database::models::{EnrollmentSessionWriteRecord, EnrollmentWriteRecord};
 use crate::database::repositories::{
     CredentialRepository, DeviceRepository, DeviceUserRepository, EnrollmentRepository,
-    EnrollmentSessionRepository, FinishCapture, UserDeviceRepository, UserRepository,
+    EnrollmentSessionRepository, FinishCapture, MatrixOperation, MatrixOperationLeaseError,
+    SyncJobError, SyncJobRepository, UserDeviceRepository, UserRepository, SET_USER,
+    STATUS_CLAIMED, STATUS_FAILED, STATUS_PENDING, STATUS_RETRY, STATUS_SUCCEEDED,
 };
 use crate::database::{DatabaseError, DbPool};
 use crate::domains::credentials::{
@@ -36,7 +148,7 @@ use crate::domains::credentials::{
 use crate::domains::device_users::{self, DeviceUserError};
 use crate::domains::devices::DeviceStatus;
 use crate::domains::synchronization::matrix_display_name;
-use crate::domains::users::UserStatus;
+use crate::domains::users::{self, UserStatus};
 use crate::matrix::{
     capture_enroll_type, capture_increased, capture_steps, combined_capture_complete,
     configured_reader, diagnose_card_read, door_access_mode, parse_card_key_flags,
@@ -394,6 +506,9 @@ pub async fn prepare_device_enrollment(
     let device = load_active_device(devices, device_id).await?;
     let password = decrypt_password(vault, &device.password_ciphertext)?;
     let port = device_port(device.port)?;
+    // Read-only: device-basic-config, reader-config, and enroll-options, each
+    // with action=get. This does not take the operation lease and does not
+    // change door mode, users, or credentials. Deletion can still proceed.
     let supported = retry_if_reader_busy(|| {
         matrix.enrollment_capabilities(&device.host, port, &device.username, &password)
     })
@@ -485,6 +600,7 @@ pub async fn execute_device_enrollment(
     let users = UserRepository::new(pool.clone());
     let devices = DeviceRepository::new(pool.clone());
     let device_users_repo = DeviceUserRepository::new(pool.clone());
+    let jobs = SyncJobRepository::new(pool.clone());
 
     let session = sessions
         .find_by_id(session_id)
@@ -517,27 +633,36 @@ pub async fn execute_device_enrollment(
         &users,
         &devices,
         &device_users_repo,
+        &jobs,
         &vault,
         &matrix,
         session_id,
         user_id,
         device_id,
         enroll_type,
+        None,
     )
     .await;
 
     match outcome {
         Ok(saved) => {
-            persist_capture(
+            let generation = saved.lease_generation;
+            let result = persist_capture(
                 &sessions,
+                &users,
                 &vault,
                 session_id,
                 user_id,
                 device_id,
                 enroll_type,
+                generation,
                 saved,
             )
-            .await
+            .await;
+            if !matches!(result, Err(EnrollmentError::MatrixOperationStale)) {
+                release_capture_lease(&users, user_id, generation, None).await;
+            }
+            result
         }
         Err(EnrollmentError::Cancelled) => Err(EnrollmentError::Cancelled),
         Err(error) => {
@@ -562,26 +687,30 @@ pub async fn execute_device_enrollment(
     }
 }
 
-struct SavedCapture {
+pub(super) struct SavedCapture {
     card_number: Option<String>,
     card_type: Option<String>,
     identifier_type: Option<String>,
     identifier_unavailable: bool,
     /// Card command for a two-step enrollment. The face row is stored with it.
     paired_card: Option<HardwareEnrollType>,
+    /// Provision generation acquired for this capture. Still held when this returns.
+    lease_generation: i64,
 }
 
-async fn run_capture(
+pub(super) async fn run_capture(
     sessions: &EnrollmentSessionRepository,
     users: &UserRepository,
     devices: &DeviceRepository,
     device_users_repo: &DeviceUserRepository,
+    jobs: &SyncJobRepository,
     vault: &SecretVault,
     matrix: &MatrixAdapter,
     session_id: Uuid,
     user_id: Uuid,
     device_id: Uuid,
     enroll_type: HardwareEnrollType,
+    gate: Option<CaptureLeaseGate>,
 ) -> Result<SavedCapture, EnrollmentError> {
     let user = users
         .find_by_id(user_id)
@@ -600,47 +729,151 @@ async fn run_capture(
     if ref_user_id > 99_999_999 {
         return Err(EnrollmentError::InvalidArgument);
     }
-    let params = SetUserParams {
-        user_id: mapping.matrix_user_id.clone(),
-        ref_user_id,
-        name: matrix_display_name(&user.username),
-        user_active: Some(true),
-        enable_fr: match enroll_type {
-            HardwareEnrollType::Face
-            | HardwareEnrollType::CardThenFace
-            | HardwareEnrollType::FaceThenCard => Some(true),
-            _ => None,
-        },
-    };
-    match matrix
-        .set_user(&device.host, port, &device.username, &password, &params)
+    let job_statuses = jobs
+        .statuses_for(device_id, user_id, SET_USER)
         .await
-    {
-        Ok(()) => {}
-        Err(error) if reader_is_busy(&error) => {
-            quiet_for_reader().await;
-            matrix
-                .set_user(&device.host, port, &device.username, &password, &params)
-                .await
-                .map_err(map_matrix_error)?;
-        }
-        Err(error) => return Err(map_matrix_error(error)),
+        .map_err(map_job_error)?;
+    if matches!(
+        initial_set_user(mapping.provisioned_at.is_some(), &job_statuses),
+        InitialSet::Block
+    ) {
+        return Err(EnrollmentError::SyncJob);
     }
-    device_users::mark_provisioned(device_users_repo, mapping.id)
-        .await
-        .map_err(map_device_user_error)?;
+    let generation = acquire_capture_lease(users, user_id, gate.as_ref()).await?;
+    let keep_lease = Arc::new(AtomicBool::new(false));
+    let outcome = capture_after_lease(
+        sessions,
+        users,
+        devices,
+        device_users_repo,
+        matrix,
+        session_id,
+        user_id,
+        device_id,
+        enroll_type,
+        &device,
+        port,
+        &password,
+        &mapping,
+        ref_user_id,
+        &user.username,
+        generation,
+        gate.clone(),
+        Arc::clone(&keep_lease),
+    )
+    .await;
+    match outcome {
+        Ok(mut saved) => {
+            saved.lease_generation = generation;
+            Ok(saved)
+        }
+        Err(error) => {
+            if !keep_lease.load(Ordering::Relaxed) {
+                release_capture_lease(users, user_id, generation, gate.as_ref()).await;
+            }
+            Err(error)
+        }
+    }
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn capture_after_lease(
+    sessions: &EnrollmentSessionRepository,
+    users: &UserRepository,
+    devices: &DeviceRepository,
+    device_users_repo: &DeviceUserRepository,
+    matrix: &MatrixAdapter,
+    session_id: Uuid,
+    user_id: Uuid,
+    device_id: Uuid,
+    enroll_type: HardwareEnrollType,
+    device: &crate::database::models::DeviceRecord,
+    port: u16,
+    password: &str,
+    mapping: &crate::domains::device_users::DeviceUser,
+    ref_user_id: u32,
+    username: &str,
+    generation: i64,
+    gate: Option<CaptureLeaseGate>,
+    keep_lease: Arc<AtomicBool>,
+) -> Result<SavedCapture, EnrollmentError> {
+    pause_capture(gate.as_ref(), CapturePause::Acquired).await;
+    if mapping.provisioned_at.is_none() {
+        let params = SetUserParams {
+            user_id: mapping.matrix_user_id.clone(),
+            ref_user_id,
+            name: matrix_display_name(username),
+            user_active: Some(true),
+            enable_fr: match enroll_type {
+                HardwareEnrollType::Face
+                | HardwareEnrollType::CardThenFace
+                | HardwareEnrollType::FaceThenCard => Some(true),
+                _ => None,
+            },
+        };
+        match matrix
+            .set_user(&device.host, port, &device.username, password, &params)
+            .await
+        {
+            Ok(()) => {}
+            Err(error) if reader_is_busy(&error) => {
+                quiet_for_reader().await;
+                continue_capture_lease(users, user_id, generation, gate.as_ref(), &keep_lease)
+                    .await?;
+                matrix
+                    .set_user(&device.host, port, &device.username, password, &params)
+                    .await
+                    .map_err(map_matrix_error)?;
+            }
+            Err(error) => return Err(map_matrix_error(error)),
+        }
+        pause_capture(gate.as_ref(), CapturePause::BeforeProvision).await;
+        if let Err(error) = record_provision(
+            device_users_repo,
+            user_id,
+            mapping.id,
+            generation,
+            gate.as_ref(),
+        )
+        .await
+        {
+            if matches!(
+                error,
+                EnrollmentError::MatrixOperationStale | EnrollmentError::Unavailable
+            ) {
+                keep_lease.store(true, Ordering::Relaxed);
+            }
+            return Err(error);
+        }
+        pause_capture(gate.as_ref(), CapturePause::AfterFirstWrite).await;
+    }
+
+    continue_capture_lease(users, user_id, generation, gate.as_ref(), &keep_lease).await?;
     let reader_config = if stores_card(enroll_type) {
-        retry_if_reader_busy(|| {
-            matrix.enable_card_and_face_access(&device.host, port, &device.username, &password)
-        })
-        .await?
+        continue_capture_lease(users, user_id, generation, gate.as_ref(), &keep_lease).await?;
+        match matrix
+            .enable_card_and_face_access(&device.host, port, &device.username, &password)
+            .await
+        {
+            Ok(config) => config,
+            Err(error) if reader_is_busy(&error) => {
+                quiet_for_reader().await;
+                continue_capture_lease(users, user_id, generation, gate.as_ref(), &keep_lease)
+                    .await?;
+                matrix
+                    .enable_card_and_face_access(&device.host, port, &device.username, &password)
+                    .await
+                    .map_err(map_matrix_error)?
+            }
+            Err(error) => return Err(map_matrix_error(error)),
+        }
     } else {
         String::new()
     };
     if enroll_type.is_two_step() {
         return capture_two_factors(
             sessions,
+            users,
             devices,
             matrix,
             session_id,
@@ -653,6 +886,9 @@ async fn run_capture(
             &password,
             &mapping.matrix_user_id,
             &reader_config,
+            generation,
+            gate.clone(),
+            Arc::clone(&keep_lease),
         )
         .await;
     }
@@ -726,6 +962,7 @@ async fn run_capture(
 
     capture_on_reader(
         matrix,
+        users,
         &device.host,
         port,
         &device.username,
@@ -736,6 +973,9 @@ async fn run_capture(
         user_id,
         before,
         &before_cards,
+        generation,
+        gate.as_ref(),
+        &keep_lease,
     )
     .await?;
 
@@ -773,6 +1013,7 @@ async fn run_capture(
     }
 
     if enroll_type == HardwareEnrollType::Face {
+        continue_capture_lease(users, user_id, generation, gate.as_ref(), &keep_lease).await?;
         if let Err(error) = matrix
             .set_face_recognition_enabled(
                 &device.host,
@@ -794,7 +1035,20 @@ async fn run_capture(
             );
         }
     }
-    drop(password);
+    if stores_face(enroll_type) {
+        remember_face_photo(
+            users,
+            matrix,
+            user_id,
+            device_id,
+            &device.host,
+            port,
+            &device.username,
+            &password,
+            &mapping.matrix_user_id,
+        )
+        .await;
+    }
     record_online(devices, device_id).await;
 
     let card_number = parsed
@@ -812,11 +1066,13 @@ async fn run_capture(
             .map(|value| value.as_str().to_string()),
         identifier_unavailable,
         paired_card: None,
+        lease_generation: 0,
     })
 }
 
 async fn capture_two_factors(
     sessions: &EnrollmentSessionRepository,
+    users: &UserRepository,
     devices: &DeviceRepository,
     matrix: &MatrixAdapter,
     session_id: Uuid,
@@ -829,6 +1085,9 @@ async fn capture_two_factors(
     password: &str,
     matrix_user_id: &str,
     reader_config: &str,
+    generation: i64,
+    gate: Option<CaptureLeaseGate>,
+    keep_lease: Arc<AtomicBool>,
 ) -> Result<SavedCapture, EnrollmentError> {
     let before = matrix
         .credential_counts(host, port, username, password, matrix_user_id)
@@ -870,6 +1129,7 @@ async fn capture_two_factors(
         );
         capture_on_reader(
             matrix,
+            users,
             host,
             port,
             username,
@@ -880,6 +1140,9 @@ async fn capture_two_factors(
             user_id,
             before,
             &before_cards,
+            generation,
+            gate.as_ref(),
+            &keep_lease,
         )
         .await?;
     }
@@ -921,6 +1184,7 @@ async fn capture_two_factors(
     if !combined_capture_complete(before, after) {
         return Err(EnrollmentError::NotCaptured);
     }
+    continue_capture_lease(users, user_id, generation, gate.as_ref(), &keep_lease).await?;
     if let Err(error) = matrix
         .set_face_recognition_enabled(host, port, username, password, matrix_user_id, true)
         .await
@@ -933,6 +1197,20 @@ async fn capture_two_factors(
             user_id = %user_id,
             "face recognition flag was not confirmed; enrollment is still stored for the user"
         );
+    }
+    if stores_face(enroll_type) {
+        remember_face_photo(
+            users,
+            matrix,
+            user_id,
+            device_id,
+            host,
+            port,
+            username,
+            password,
+            matrix_user_id,
+        )
+        .await;
     }
     record_online(devices, device_id).await;
 
@@ -951,16 +1229,19 @@ async fn capture_two_factors(
             .map(|value| value.as_str().to_string()),
         identifier_unavailable,
         paired_card: Some(card_step),
+        lease_generation: 0,
     })
 }
 
 async fn persist_capture(
     sessions: &EnrollmentSessionRepository,
+    users: &UserRepository,
     vault: &SecretVault,
     session_id: Uuid,
     user_id: Uuid,
     device_id: Uuid,
     enroll_type: HardwareEnrollType,
+    generation: i64,
     saved: SavedCapture,
 ) -> Result<Uuid, EnrollmentError> {
     let still_open = advance(sessions, session_id, EnrollmentSessionStatus::Saving).await?;
@@ -970,11 +1251,13 @@ async fn persist_capture(
     if let Some(card_step) = saved.paired_card {
         return persist_paired_capture(
             sessions,
+            users,
             vault,
             session_id,
             user_id,
             device_id,
             enroll_type,
+            generation,
             card_step,
             saved,
         )
@@ -1018,7 +1301,9 @@ async fn persist_capture(
         updated_at: now,
     };
     match sessions
-        .finish_capture(
+        .finish_capture_for_provision_lease(
+            user_id,
+            generation,
             session_id,
             &credential,
             &enrollment,
@@ -1058,7 +1343,7 @@ async fn persist_capture(
             Ok(id)
         }
         Ok(FinishCapture::Skipped) => Err(EnrollmentError::Cancelled),
-        Err(error) if error.is_unique_violation() => {
+        Err(MatrixOperationLeaseError::Database(error)) if error.is_unique_violation() => {
             let status = terminal_after_capture(
                 false,
                 CaptureVerdict::Increased,
@@ -1075,6 +1360,9 @@ async fn persist_capture(
             )
             .await;
             Err(EnrollmentError::Duplicate)
+        }
+        Err(MatrixOperationLeaseError::Stale | MatrixOperationLeaseError::Inconsistent) => {
+            Err(EnrollmentError::MatrixOperationStale)
         }
         Err(error) => {
             tracing::error!(
@@ -1126,6 +1414,62 @@ fn device_port(port: i32) -> Result<u16, EnrollmentError> {
     u16::try_from(port).map_err(|_| EnrollmentError::InvalidArgument)
 }
 
+fn stores_face(enroll_type: HardwareEnrollType) -> bool {
+    matches!(
+        enroll_type,
+        HardwareEnrollType::Face
+            | HardwareEnrollType::CardThenFace
+            | HardwareEnrollType::FaceThenCard
+    )
+}
+
+/// Read the display picture after a face enrollment. A missing picture does not
+/// fail the enrollment, and the matching template is never requested.
+async fn remember_face_photo(
+    users: &UserRepository,
+    matrix: &MatrixAdapter,
+    user_id: Uuid,
+    device_id: Uuid,
+    host: &str,
+    port: u16,
+    username: &str,
+    password: &str,
+    matrix_user_id: &str,
+) {
+    let image = match matrix
+        .get_face_image(host, port, username, password, matrix_user_id)
+        .await
+    {
+        Ok(Some(image)) => image,
+        Ok(None) => {
+            tracing::info!(
+                user_id = %user_id,
+                device_id = %device_id,
+                "face photo was not returned"
+            );
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(
+                user_id = %user_id,
+                device_id = %device_id,
+                error = %map_matrix_error(error),
+                "face photo was not returned"
+            );
+            return;
+        }
+    };
+    match users::save_face_photo(users, user_id, &image).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(user_id = %user_id, "face photo was not saved");
+        }
+        Err(error) => {
+            tracing::warn!(user_id = %user_id, error = %error, "face photo was not saved");
+        }
+    }
+}
+
 fn stores_card(enroll_type: HardwareEnrollType) -> bool {
     matches!(
         enroll_type,
@@ -1139,11 +1483,13 @@ fn stores_card(enroll_type: HardwareEnrollType) -> bool {
 
 async fn persist_paired_capture(
     sessions: &EnrollmentSessionRepository,
+    _users: &UserRepository,
     vault: &SecretVault,
     session_id: Uuid,
     user_id: Uuid,
     device_id: Uuid,
     enroll_type: HardwareEnrollType,
+    generation: i64,
     card_step: HardwareEnrollType,
     saved: SavedCapture,
 ) -> Result<Uuid, EnrollmentError> {
@@ -1186,7 +1532,9 @@ async fn persist_paired_capture(
     let card_enrollment = enrollment_write(user_id, card.id, device_id, digest, now);
     let face_enrollment = enrollment_write(user_id, face.id, device_id, None, now);
     match sessions
-        .finish_capture(
+        .finish_capture_for_provision_lease(
+            user_id,
+            generation,
             session_id,
             &card,
             &card_enrollment,
@@ -1218,7 +1566,7 @@ async fn persist_paired_capture(
             Ok(id)
         }
         Ok(FinishCapture::Skipped) => Err(EnrollmentError::Cancelled),
-        Err(error) if error.is_unique_violation() => {
+        Err(MatrixOperationLeaseError::Database(error)) if error.is_unique_violation() => {
             close_session(
                 sessions,
                 session_id,
@@ -1231,6 +1579,9 @@ async fn persist_paired_capture(
             .await;
             Err(EnrollmentError::Duplicate)
         }
+        Err(MatrixOperationLeaseError::Stale | MatrixOperationLeaseError::Inconsistent) => {
+            Err(EnrollmentError::MatrixOperationStale)
+        }
         Err(error) => {
             close_session(
                 sessions,
@@ -1242,7 +1593,10 @@ async fn persist_paired_capture(
                 enroll_type.as_str(),
             )
             .await;
-            Err(map_db_error(error))
+            Err(match error {
+                MatrixOperationLeaseError::Database(error) => map_db_error(error),
+                _ => EnrollmentError::PersistenceFailed,
+            })
         }
     }
 }
@@ -1314,6 +1668,7 @@ async fn reader_in_menu(
 
 async fn capture_on_reader(
     matrix: &MatrixAdapter,
+    users: &UserRepository,
     host: &str,
     port: u16,
     username: &str,
@@ -1324,6 +1679,9 @@ async fn capture_on_reader(
     user_id: Uuid,
     before: crate::matrix::CredentialCounts,
     before_cards: &[String],
+    generation: i64,
+    gate: Option<&CaptureLeaseGate>,
+    keep_lease: &AtomicBool,
 ) -> Result<(), EnrollmentError> {
     tracing::info!(
         device_id = %device_id,
@@ -1331,6 +1689,7 @@ async fn capture_on_reader(
         enroll_type = enroll_type.as_str(),
         "starting hardware enrollment"
     );
+    continue_capture_lease(users, user_id, generation, gate, keep_lease).await?;
     match matrix
         .enroll_user(host, port, username, password, matrix_user_id, enroll_type)
         .await
@@ -1375,6 +1734,7 @@ async fn capture_on_reader(
             {
                 return Ok(());
             }
+            continue_capture_lease(users, user_id, generation, gate, keep_lease).await?;
             matrix
                 .enroll_user(host, port, username, password, matrix_user_id, enroll_type)
                 .await
@@ -1568,6 +1928,222 @@ fn map_secret_error(error: SecretError) -> EnrollmentError {
     }
 }
 
+enum CapturePause {
+    Acquired,
+    BeforeProvision,
+    AfterFirstWrite,
+    BeforeRelease,
+}
+
+async fn pause_capture(gate: Option<&CaptureLeaseGate>, phase: CapturePause) {
+    let Some(gate) = gate else {
+        return;
+    };
+    match phase {
+        CapturePause::Acquired => {
+            gate.arrive_acquired().await;
+            gate.release_acquired().await;
+        }
+        CapturePause::BeforeProvision => {
+            gate.arrive_before_provision().await;
+            gate.release_before_provision().await;
+        }
+        CapturePause::AfterFirstWrite => {
+            gate.arrive_after_first_write().await;
+            gate.release_after_first_write().await;
+        }
+        CapturePause::BeforeRelease => {
+            gate.arrive_before_release().await;
+            gate.release_before_release().await;
+        }
+    }
+}
+
+async fn continue_capture_lease(
+    users: &UserRepository,
+    user_id: Uuid,
+    generation: i64,
+    gate: Option<&CaptureLeaseGate>,
+    keep_lease: &AtomicBool,
+) -> Result<(), EnrollmentError> {
+    if let Err(error) = renew_capture_lease(users, user_id, generation, gate).await {
+        if matches!(
+            error,
+            EnrollmentError::MatrixOperationStale | EnrollmentError::Unavailable
+        ) {
+            keep_lease.store(true, Ordering::Relaxed);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn renew_capture_lease(
+    users: &UserRepository,
+    user_id: Uuid,
+    generation: i64,
+    gate: Option<&CaptureLeaseGate>,
+) -> Result<(), EnrollmentError> {
+    if gate.is_some_and(CaptureLeaseGate::renew_fails) {
+        tracing::error!(user_id = %user_id, "capture lease was not renewed");
+        return Err(EnrollmentError::Unavailable);
+    }
+    let now = Utc::now();
+    match users
+        .renew_matrix_operation(
+            user_id,
+            MatrixOperation::Provision,
+            generation,
+            now,
+            now + CAPTURE_LEASE,
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(
+            MatrixOperationLeaseError::Stale
+            | MatrixOperationLeaseError::Inconsistent
+            | MatrixOperationLeaseError::Expired,
+        ) => Err(EnrollmentError::MatrixOperationStale),
+        Err(MatrixOperationLeaseError::NotFound) => Err(EnrollmentError::UserNotFound),
+        Err(error) => {
+            tracing::error!(error = %error, user_id = %user_id, "capture lease was not renewed");
+            Err(EnrollmentError::Unavailable)
+        }
+    }
+}
+
+async fn acquire_capture_lease(
+    users: &UserRepository,
+    user_id: Uuid,
+    gate: Option<&CaptureLeaseGate>,
+) -> Result<i64, EnrollmentError> {
+    if gate.is_some_and(CaptureLeaseGate::acquire_fails) {
+        tracing::error!(user_id = %user_id, "capture lease was not acquired");
+        return Err(EnrollmentError::Unavailable);
+    }
+    let now = Utc::now();
+    match users
+        .acquire_matrix_operation(
+            user_id,
+            MatrixOperation::Provision,
+            now,
+            now + CAPTURE_LEASE,
+        )
+        .await
+    {
+        Ok(lease) => Ok(lease.generation),
+        Err(MatrixOperationLeaseError::DeletionStarted) => Err(EnrollmentError::DeletionInProgress),
+        Err(MatrixOperationLeaseError::Busy) => Err(EnrollmentError::MatrixOperationBusy),
+        Err(MatrixOperationLeaseError::NotFound) => Err(EnrollmentError::UserNotFound),
+        Err(error) => {
+            tracing::error!(error = %error, user_id = %user_id, "capture lease was not acquired");
+            Err(EnrollmentError::Unavailable)
+        }
+    }
+}
+
+async fn record_provision(
+    device_users_repo: &DeviceUserRepository,
+    user_id: Uuid,
+    mapping_id: Uuid,
+    generation: i64,
+    gate: Option<&CaptureLeaseGate>,
+) -> Result<(), EnrollmentError> {
+    if gate.is_some_and(CaptureLeaseGate::validation_fails) {
+        tracing::error!(user_id = %user_id, "provision lease could not be checked before provisioning");
+        return Err(EnrollmentError::Unavailable);
+    }
+    match device_users_repo
+        .mark_provisioned_for_provision_lease(user_id, mapping_id, generation, Utc::now())
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(MatrixOperationLeaseError::Stale | MatrixOperationLeaseError::Inconsistent) => {
+            Err(EnrollmentError::MatrixOperationStale)
+        }
+        Err(MatrixOperationLeaseError::NotFound) => Err(EnrollmentError::UserNotFound),
+        Err(MatrixOperationLeaseError::Database(_)) => {
+            tracing::error!(user_id = %user_id, "provision lease could not be checked before provisioning");
+            Err(EnrollmentError::Unavailable)
+        }
+        Err(error) => {
+            tracing::error!(error = %error, user_id = %user_id, "provision lease could not be checked before provisioning");
+            Err(EnrollmentError::Unavailable)
+        }
+    }
+}
+
+async fn release_capture_lease(
+    users: &UserRepository,
+    user_id: Uuid,
+    generation: i64,
+    gate: Option<&CaptureLeaseGate>,
+) {
+    pause_capture(gate, CapturePause::BeforeRelease).await;
+    match users
+        .release_matrix_operation(user_id, MatrixOperation::Provision, generation)
+        .await
+    {
+        Ok(()) => {}
+        Err(MatrixOperationLeaseError::Stale | MatrixOperationLeaseError::Inconsistent) => {
+            tracing::info!(
+                user_id = %user_id,
+                generation,
+                "capture lease release left the current lease unchanged"
+            );
+        }
+        Err(error) => {
+            tracing::error!(
+                error = %error,
+                user_id = %user_id,
+                generation,
+                "capture lease release failed"
+            );
+        }
+    }
+}
+
+enum InitialSet {
+    Send,
+    Skip,
+    Block,
+}
+
+/// The capture path's first `users?action=set`.
+///
+/// A succeeded or failed job is not `provisioned_at`. Those rows stay after
+/// the worker finishes. Pending, claimed, and retry jobs still send
+/// `set_user` from the worker, so capture stops instead of writing at the
+/// same time. A finished job with no `provisioned_at` also stops capture:
+/// this path does not treat that row as proof the user is on the device.
+fn initial_set_user(provisioned: bool, statuses: &[String]) -> InitialSet {
+    let active = statuses.iter().any(|status| {
+        matches!(
+            status.as_str(),
+            STATUS_PENDING | STATUS_CLAIMED | STATUS_RETRY
+        )
+    });
+    if active {
+        return InitialSet::Block;
+    }
+    let finished = statuses
+        .iter()
+        .any(|status| matches!(status.as_str(), STATUS_FAILED | STATUS_SUCCEEDED));
+    if finished && !provisioned {
+        return InitialSet::Block;
+    }
+    if provisioned {
+        return InitialSet::Skip;
+    }
+    InitialSet::Send
+}
+
+fn map_job_error(error: SyncJobError) -> EnrollmentError {
+    tracing::error!(error = %error, "sync job lookup failed during enrollment");
+    EnrollmentError::Unavailable
+}
+
 fn map_db_error(error: DatabaseError) -> EnrollmentError {
     if error.is_unique_violation() {
         return EnrollmentError::Duplicate;
@@ -1615,6 +2191,24 @@ fn map_matrix_error(error: MatrixAdapterError) -> EnrollmentError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_set_follows_provisioned_at_and_every_job_status() {
+        let none: &[String] = &[];
+        assert!(matches!(initial_set_user(false, none), InitialSet::Send));
+        assert!(matches!(initial_set_user(true, none), InitialSet::Skip));
+
+        for status in [STATUS_PENDING, STATUS_CLAIMED, STATUS_RETRY] {
+            let rows = vec![status.to_string()];
+            assert!(matches!(initial_set_user(false, &rows), InitialSet::Block));
+            assert!(matches!(initial_set_user(true, &rows), InitialSet::Block));
+        }
+        for status in [STATUS_FAILED, STATUS_SUCCEEDED] {
+            let rows = vec![status.to_string()];
+            assert!(matches!(initial_set_user(false, &rows), InitialSet::Block));
+            assert!(matches!(initial_set_user(true, &rows), InitialSet::Skip));
+        }
+    }
 
     #[test]
     fn response_code_16_means_the_reader_is_busy() {

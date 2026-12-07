@@ -14,15 +14,23 @@ export type SyncUserFailure = {
   code: string;
 };
 
+export type QueuedDeviceUser = {
+  userId: string;
+  username: string;
+  status: "pending" | "claimed" | "retry" | string;
+};
+
 export type SyncUsersResult = {
   deviceId: string;
   synced: SyncedDeviceUser[];
+  queued: QueuedDeviceUser[];
   failed: SyncUserFailure[];
 };
 
 /**
- * Push users that are already assigned to a device onto that COSEC device.
+ * Queue users that are already assigned to a device.
  * Does not send credentials or device passwords to the UI.
+ * `synced` means provisioning is already confirmed. `queued` has not been confirmed.
  */
 export async function syncAssignedUsers(
   deviceId: string,
@@ -57,6 +65,14 @@ export function syncErrorMessage(code: string): string {
       return "That user does not exist.";
     case "USER_DEVICE_NOT_FOUND":
       return "That user is not assigned to this device.";
+    case "USER_INACTIVE":
+      return "That user is inactive.";
+    case "SYNC_NOT_QUEUED":
+      return "That user was not queued for the device.";
+    case "SYNC_NOT_CONFIRMED":
+      return "The device add was not confirmed.";
+    case "SYNC_JOB_FAILED":
+      return "The device add failed and was not queued again.";
     case "DEVICE_USER_SEQUENCE_EXHAUSTED":
       return "This device has no remaining Matrix user ids.";
     case "MATRIX_TIMEOUT":

@@ -6,6 +6,11 @@ CREATE TABLE users (
     short_name NVARCHAR(15) NULL,
     full_name NVARCHAR(200) NULL,
     reference_id BIGINT NULL,
+    face_photo VARBINARY(MAX) NULL,
+    deletion_started_at DATETIMEOFFSET NULL,
+    matrix_operation NVARCHAR(16) NULL,
+    matrix_operation_until DATETIMEOFFSET NULL,
+    matrix_operation_generation BIGINT NOT NULL CONSTRAINT users_matrix_operation_generation_default DEFAULT 0,
     created_at DATETIMEOFFSET NOT NULL,
     updated_at DATETIMEOFFSET NOT NULL,
     CONSTRAINT users_username_not_blank CHECK (LTRIM(RTRIM(username)) <> N''),
@@ -15,6 +20,12 @@ CREATE TABLE users (
     ),
     CONSTRAINT users_reference_id_range CHECK (
         reference_id IS NULL OR (reference_id >= 1 AND reference_id <= 99999999)
+    ),
+    CONSTRAINT users_matrix_operation_allowed CHECK (
+        matrix_operation IS NULL OR matrix_operation IN (N'provision', N'delete')
+    ),
+    CONSTRAINT users_matrix_operation_generation_nonnegative CHECK (
+        matrix_operation_generation >= 0
     )
 );
 
@@ -212,6 +223,63 @@ CREATE TABLE events (
     CONSTRAINT events_seq_range CHECK (seq_number >= 0 AND seq_number <= 500000)
 );
 
+CREATE TABLE sync_jobs (
+    id UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
+    device_id UNIQUEIDENTIFIER NOT NULL,
+    user_id UNIQUEIDENTIFIER NOT NULL,
+    enrollment_id UNIQUEIDENTIFIER NULL,
+    operation NVARCHAR(32) NOT NULL,
+    status NVARCHAR(16) NOT NULL,
+    attempt_count INT NOT NULL,
+    claim_generation BIGINT NOT NULL CONSTRAINT sync_jobs_claim_generation_default DEFAULT 0,
+    next_attempt_at DATETIMEOFFSET NULL,
+    last_error_code NVARCHAR(64) NULL,
+    claimed_at DATETIMEOFFSET NULL,
+    finished_at DATETIMEOFFSET NULL,
+    created_at DATETIMEOFFSET NOT NULL,
+    updated_at DATETIMEOFFSET NOT NULL,
+    CONSTRAINT sync_jobs_device_fk FOREIGN KEY (device_id) REFERENCES devices (id),
+    CONSTRAINT sync_jobs_user_fk FOREIGN KEY (user_id) REFERENCES users (id),
+    CONSTRAINT sync_jobs_enrollment_fk FOREIGN KEY (enrollment_id) REFERENCES enrollments (id),
+    CONSTRAINT sync_jobs_operation_allowed CHECK (
+        operation IN (N'set_user', N'set_pin', N'delete_user')
+    ),
+    CONSTRAINT sync_jobs_status_allowed CHECK (
+        status IN (N'pending', N'claimed', N'succeeded', N'retry', N'failed')
+    ),
+    CONSTRAINT sync_jobs_attempt_count_nonnegative CHECK (attempt_count >= 0),
+    CONSTRAINT sync_jobs_claim_generation_nonnegative CHECK (claim_generation >= 0),
+    CONSTRAINT sync_jobs_error_code_shape CHECK (
+        last_error_code IS NULL
+        OR (
+            LEN(last_error_code) BETWEEN 1 AND 64
+            AND last_error_code NOT LIKE N'%[^A-Z0-9_]%'
+            AND LEFT(last_error_code, 1) LIKE N'[A-Z]'
+        )
+    ),
+    CONSTRAINT sync_jobs_claim_timestamp CHECK (
+        (status = N'claimed' AND claimed_at IS NOT NULL)
+        OR (status <> N'claimed' AND claimed_at IS NULL)
+    ),
+    CONSTRAINT sync_jobs_finish_timestamp CHECK (
+        (status IN (N'succeeded', N'failed') AND finished_at IS NOT NULL)
+        OR (status IN (N'pending', N'claimed', N'retry') AND finished_at IS NULL)
+    ),
+    CONSTRAINT sync_jobs_retry_schedule CHECK (
+        status <> N'retry' OR next_attempt_at IS NOT NULL
+    ),
+    CONSTRAINT sync_jobs_failure_has_code CHECK (
+        status NOT IN (N'retry', N'failed') OR last_error_code IS NOT NULL
+    ),
+    CONSTRAINT sync_jobs_success_clears_code CHECK (
+        status <> N'succeeded' OR last_error_code IS NULL
+    )
+);
+
+CREATE UNIQUE INDEX sync_jobs_active_user_operation_unique
+    ON sync_jobs (device_id, user_id, operation)
+    WHERE status IN (N'pending', N'claimed', N'retry');
+
 CREATE INDEX credentials_user_id_idx ON credentials (user_id);
 CREATE INDEX enrollments_user_created_idx ON enrollments (user_id, created_at);
 CREATE INDEX device_users_device_id_idx ON device_users (device_id);
@@ -219,3 +287,8 @@ CREATE INDEX user_devices_device_id_idx ON user_devices (device_id);
 CREATE INDEX enrollment_sessions_device_status_idx ON enrollment_sessions (device_id, status, created_at);
 CREATE INDEX events_device_seq_idx ON events (device_id, roll_over_count, seq_number);
 CREATE INDEX events_recent_idx ON events (roll_over_count, seq_number);
+CREATE INDEX sync_jobs_device_status_created_idx ON sync_jobs (device_id, status, created_at, id);
+CREATE INDEX sync_jobs_claimable_idx ON sync_jobs (next_attempt_at, created_at, id)
+    WHERE status IN (N'pending', N'retry');
+CREATE INDEX sync_jobs_claimed_at_idx ON sync_jobs (claimed_at, id)
+    WHERE status = N'claimed';

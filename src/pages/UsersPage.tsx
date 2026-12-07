@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/toaster";
 import { asErrorMessage, useDeleteUser, useRegisterUser, useUsersQuery } from "@/hooks/useUsers";
+import { getUserFacePhoto } from "@/services/users";
 import { usePagedItems } from "@/lib/paging";
 import type { User, UserStatus } from "@/types/users";
 
@@ -23,6 +24,7 @@ export function UsersPage({ enabled, onEnroll }: UsersPageProps) {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | UserStatus>("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [facePhotoUrl, setFacePhotoUrl] = useState<string | null>(null);
   const [registering, setRegistering] = useState(false);
 
   const users = usersQuery.data ?? [];
@@ -56,6 +58,39 @@ export function UsersPage({ enabled, onEnroll }: UsersPageProps) {
   }, [filtered, selectedId]);
 
   const selected = users.find((user) => user.id === selectedId) ?? null;
+
+  useEffect(() => {
+    if (!selectedId) {
+      setFacePhotoUrl(null);
+      return;
+    }
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    setFacePhotoUrl(null);
+    void getUserFacePhoto(selectedId)
+      .then((photo) => {
+        if (cancelled || !photo) {
+          return;
+        }
+        if (photo.contentType !== "image/jpeg" && photo.contentType !== "image/png") {
+          return;
+        }
+        const blob = new Blob([Uint8Array.from(photo.bytes)], { type: photo.contentType });
+        objectUrl = URL.createObjectURL(blob);
+        setFacePhotoUrl(objectUrl);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFacePhotoUrl(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+  }, [selectedId]);
 
   async function onDelete(user: User) {
     try {
@@ -176,6 +211,7 @@ export function UsersPage({ enabled, onEnroll }: UsersPageProps) {
             users={users}
             filtered={filtered}
             selected={selected}
+            facePhotoUrl={facePhotoUrl}
             onSelect={setSelectedId}
             removing={deleteUser.isPending}
             onDelete={(user) => void onDelete(user)}
@@ -324,6 +360,7 @@ function UserList({
   users,
   filtered,
   selected,
+  facePhotoUrl,
   onSelect,
   removing,
   onDelete,
@@ -338,6 +375,7 @@ function UserList({
   users: User[];
   filtered: User[];
   selected: User | null;
+  facePhotoUrl: string | null;
   onSelect: (id: string) => void;
   removing: boolean;
   onDelete: (user: User) => void;
@@ -439,6 +477,15 @@ function UserList({
                 </div>
                 <StatusBadge status={selected.status} />
               </div>
+              {facePhotoUrl ? (
+                <div className="border-b border-border px-4 py-4">
+                  <img
+                    src={facePhotoUrl}
+                    alt={`${selected.username} face`}
+                    className="mx-auto h-40 w-40 rounded-lg object-cover"
+                  />
+                </div>
+              ) : null}
               <dl className="grid gap-3 px-4 py-4 sm:grid-cols-2">
                 <Detail label="ID" value={selected.matrixUserId ?? "Not reported"} />
                 <Detail label="Name" value={selected.username} />

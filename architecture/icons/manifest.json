@@ -1,0 +1,120 @@
+{
+  "react": {
+    "source": "svgl",
+    "url": "https://svgl.app/library/react_light.svg",
+    "file": "react.svg",
+    "bytes": 6534,
+    "dark_file": "react_dark.svg",
+    "dark_url": "https://svgl.app/library/react_dark.svg"
+  },
+  "rust": {
+    "source": "svgl",
+    "url": "https://svgl.app/library/rust.svg",
+    "file": "rust.svg",
+    "bytes": 5425,
+    "dark_file": "rust_dark.svg",
+    "dark_url": "https://svgl.app/library/rust_dark.svg"
+  },
+  "postgresql": {
+    "source": "svgl",
+    "url": "https://svgl.app/library/postgresql.svg",
+    "file": "postgresql.svg",
+    "bytes": 3944
+  },
+  "typescript": {
+    "source": "svgl",
+    "url": "https://svgl.app/library/typescript.svg",
+    "file": "typescript.svg",
+    "bytes": 1744
+  },
+  "tauri": {
+    "source": "svgl",
+    "url": "https://svgl.app/library/tauri.svg",
+    "file": "tauri.svg",
+    "bytes": 1292
+  },
+  "windows": {
+    "source": "svgl",
+    "url": "https://svgl.app/library/windows.svg",
+    "file": "windows.svg",
+    "bytes": 297
+  },
+  "operator": {
+    "source": "lucide",
+    "url": "https://cdn.jsdelivr.net/npm/lucide-static/icons/user.svg",
+    "file": "operator.svg",
+    "bytes": 371
+  },
+  "records": {
+    "source": "lucide",
+    "url": "https://cdn.jsdelivr.net/npm/lucide-static/icons/users.svg",
+    "file": "records.svg",
+    "bytes": 456
+  },
+  "enroll": {
+    "source": "lucide",
+    "url": "https://cdn.jsdelivr.net/npm/lucide-static/icons/scan-face.svg",
+    "file": "enroll.svg",
+    "bytes": 531
+  },
+  "sync": {
+    "source": "lucide",
+    "url": "https://cdn.jsdelivr.net/npm/lucide-static/icons/refresh-cw.svg",
+    "file": "sync.svg",
+    "bytes": 470
+  },
+  "events": {
+    "source": "lucide",
+    "url": "https://cdn.jsdelivr.net/npm/lucide-static/icons/radio.svg",
+    "file": "events.svg",
+    "bytes": 510
+  },
+  "health": {
+    "source": "lucide",
+    "url": "https://cdn.jsdelivr.net/npm/lucide-static/icons/heart-pulse.svg",
+    "file": "health.svg",
+    "bytes": 508
+  },
+  "controls": {
+    "source": "lucide",
+    "url": "https://cdn.jsdelivr.net/npm/lucide-static/icons/shield.svg",
+    "file": "controls.svg",
+    "bytes": 460
+  },
+  "planned": {
+    "source": "lucide",
+    "url": "https://cdn.jsdelivr.net/npm/lucide-static/icons/circle-dashed.svg",
+    "file": "planned.svg",
+    "bytes": 671
+  },
+  "repos": {
+    "source": "lucide",
+    "url": "https://cdn.jsdelivr.net/npm/lucide-static/icons/database.svg",
+    "file": "repos.svg",
+    "bytes": 403
+  },
+  "vault": {
+    "source": "lucide",
+    "url": "https://cdn.jsdelivr.net/npm/lucide-static/icons/lock.svg",
+    "file": "vault.svg",
+    "bytes": 381
+  },
+  "matrix": {
+    "source": "lucide",
+    "url": "https://cdn.jsdelivr.net/npm/lucide-static/icons/cable.svg",
+    "file": "matrix.svg",
+    "bytes": 605
+  },
+  "device": {
+    "source": "lucide",
+    "url": "https://cdn.jsdelivr.net/npm/lucide-static/icons/server.svg",
+    "file": "device.svg",
+    "bytes": 487
+  },
+  "removed": {
+    "source": "lucide",
+    "url": "https://cdn.jsdelivr.net/npm/lucide-static/icons/ban.svg",
+    "file": "removed.svg",
+    "bytes": 356
+  }
+}

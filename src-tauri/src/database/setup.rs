@@ -297,11 +297,12 @@ async fn ensure_postgres_role_and_database(
     admin: &sqlx::PgPool,
     password: &str,
 ) -> Result<(), ConnectFailure> {
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)")
-        .bind(APP_USER)
-        .fetch_one(admin)
-        .await
-        .map_err(|_| ConnectFailure::Other)?;
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)")
+            .bind(APP_USER)
+            .fetch_one(admin)
+            .await
+            .map_err(|_| ConnectFailure::Other)?;
     if !exists {
         let sql = format!(
             "CREATE ROLE {APP_USER} LOGIN PASSWORD '{}'",
@@ -319,12 +320,10 @@ async fn ensure_postgres_role_and_database(
             .await
             .map_err(|_| ConnectFailure::Other)?;
     if !db_exists {
-        sqlx::query(&format!(
-            "CREATE DATABASE {APP_DATABASE} OWNER {APP_USER}"
-        ))
-        .execute(admin)
-        .await
-        .map_err(|_| ConnectFailure::Other)?;
+        sqlx::query(&format!("CREATE DATABASE {APP_DATABASE} OWNER {APP_USER}"))
+            .execute(admin)
+            .await
+            .map_err(|_| ConnectFailure::Other)?;
     }
     Ok(())
 }
@@ -451,9 +450,12 @@ async fn open_mssql(
         .map_err(|_| ConnectFailure::Absent)?
         .map_err(|_| ConnectFailure::Absent)?;
     tcp.set_nodelay(true).map_err(|_| ConnectFailure::Other)?;
-    tiberius::Client::connect(config, tokio_util::compat::TokioAsyncWriteCompatExt::compat_write(tcp))
-        .await
-        .map_err(|error| classify_tiberius(error.to_string()))
+    tiberius::Client::connect(
+        config,
+        tokio_util::compat::TokioAsyncWriteCompatExt::compat_write(tcp),
+    )
+    .await
+    .map_err(|error| classify_tiberius(error.to_string()))
 }
 
 async fn mssql_database_exists(
@@ -466,10 +468,7 @@ async fn mssql_database_exists(
         )
         .await
         .map_err(|_| ConnectFailure::Other)?;
-    let row = stream
-        .into_row()
-        .await
-        .map_err(|_| ConnectFailure::Other)?;
+    let row = stream.into_row().await.map_err(|_| ConnectFailure::Other)?;
     Ok(row.and_then(|row| row.get::<i32, _>(0)).unwrap_or(0) == 1)
 }
 
@@ -613,8 +612,7 @@ fn is_identifier(value: &str) -> bool {
         Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
         _ => return false,
     }
-    value.len() <= 63
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    value.len() <= 63 && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 pub fn sql_statements(script: &str) -> Vec<&str> {
@@ -667,7 +665,8 @@ fn read_setup_file() -> Result<SetupFile, String> {
 fn write_setup_file(value: &SetupFile) -> Result<(), String> {
     let path = setup_path()?;
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|_| "The setup folder could not be created.".to_string())?;
+        fs::create_dir_all(dir)
+            .map_err(|_| "The setup folder could not be created.".to_string())?;
         restrict_dir(dir);
     }
     let json = serde_json::to_vec_pretty(value)
@@ -705,7 +704,7 @@ fn restrict_dir(dir: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_identifier, sql_statements, MYSQL_SCHEMA, MSSQL_SCHEMA};
+    use super::{is_identifier, sql_statements, MSSQL_SCHEMA, MYSQL_SCHEMA};
 
     #[test]
     fn identifiers_reject_sql_fragments() {

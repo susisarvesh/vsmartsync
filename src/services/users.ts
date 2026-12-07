@@ -3,6 +3,7 @@ import type {
   ImportUsersResult,
   User,
   UserDeviceAssignment,
+  UserFacePhoto,
   UserOnDevice,
 } from "../types/users";
 
@@ -13,6 +14,10 @@ import type {
  */
 export async function listUsers(): Promise<User[]> {
   return invoke<User[]>("list_users");
+}
+
+export async function getUserFacePhoto(id: string): Promise<UserFacePhoto | null> {
+  return invoke<UserFacePhoto | null>("get_user_face_photo", { id });
 }
 
 export async function importUsers(bytes: Uint8Array): Promise<ImportUsersResult> {

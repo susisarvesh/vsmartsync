@@ -1,11 +1,16 @@
 //! Users domain.
 //!
 //! Owns application people records: create, list, update username, activate, deactivate,
-//! and delete. Delete also removes the person from each Matrix device that has them.
+//! and delete. Delete also removes the person from each Matrix device that has them,
+//! unless a pending, claimed, retry, or failed sync job still references that
+//! person or one of their enrollments.
 
 mod import;
 mod removal;
 mod service;
+
+#[cfg(test)]
+mod removal_live;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -14,9 +19,38 @@ use uuid::Uuid;
 
 pub use import::{import_users, register_user, ImportRowError, ImportUsersResult};
 pub use removal::delete_user;
-pub use service::{activate_user, create_user, deactivate_user, list_users, update_user};
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use removal::delete_user_before_local_commit;
+pub use service::{
+    activate_user, create_user, deactivate_user, face_photo, list_users, save_face_photo,
+    update_user,
+};
 
 pub const MAX_USERNAME_LENGTH: usize = 200;
+/// A stored display picture larger than this is not returned.
+pub const FACE_PHOTO_MAX_BYTES: usize = 1_048_576;
+
+/// JPEG or PNG shown on a person's record. This is not a face template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserFacePhoto {
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// `Some` only for a JPEG or PNG within the display-picture size limit.
+pub fn display_photo_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 32 || bytes.len() > FACE_PHOTO_MAX_BYTES {
+        return None;
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +96,15 @@ pub enum UserError {
     InvalidUsername,
     #[error("USER_NOT_FOUND")]
     NotFound,
+    /// A sync job still references this person or one of their enrollments.
+    #[error("USER_HAS_SYNC_JOBS")]
+    HasSyncJobs,
+    /// An unexpired provision or delete lease already owns this person.
+    #[error("USER_MATRIX_OPERATION_BUSY")]
+    MatrixOperationBusy,
+    /// This delete no longer owns the lease that may remove local rows.
+    #[error("USER_MATRIX_OPERATION_STALE")]
+    MatrixOperationStale,
     #[error("DATABASE_UNAVAILABLE")]
     Unavailable,
     #[error("DEVICE_SECRET_UNAVAILABLE")]
@@ -147,13 +190,25 @@ pub fn deactivate(mut user: User, now: DateTime<Utc>) -> User {
 #[cfg(test)]
 mod tests {
     use super::{
-        activate, deactivate, new_user, normalize_username, update_username, UserError, UserStatus,
+        activate, deactivate, display_photo_type, new_user, normalize_username, update_username,
+        UserError, UserStatus,
     };
     use chrono::{TimeZone, Utc};
     use uuid::Uuid;
 
     fn now() -> chrono::DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 9, 20, 12, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn display_photo_type_accepts_jpeg_and_png_only() {
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpeg.resize(40, 1);
+        assert_eq!(display_photo_type(&jpeg), Some("image/jpeg"));
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(40, 2);
+        assert_eq!(display_photo_type(&png), Some("image/png"));
+        assert!(display_photo_type(b"<Response-Code>0</Response-Code>").is_none());
     }
 
     #[test]

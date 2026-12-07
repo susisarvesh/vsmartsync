@@ -42,6 +42,11 @@ const COMMAND_PATH: &str = "/device.cgi/command";
 const EVENTS_PATH: &str = "/device.cgi/events";
 const USERS_PATH: &str = "/device.cgi/users";
 const CREDENTIAL_PATH: &str = "/device.cgi/credential";
+/// Documented ARGO FACE face image. Type 5 is the template and is not used.
+const FACE_IMAGE_CREDENTIAL_TYPE: &str = "6";
+/// A display picture larger than this is discarded rather than stored.
+const FACE_PHOTO_MAX_BYTES: usize = 1_048_576;
+const FACE_PHOTO_MIN_BYTES: usize = 32;
 const CARD_READ_WRITE_PATH: &str = "/device.cgi/card-read-write";
 const SMART_CARD_FORMAT_PATH: &str = "/device.cgi/smart-card-format";
 const INTERNAL_CARD_FORMAT_PATH: &str = "/device.cgi/internal-card-format";
@@ -304,6 +309,38 @@ impl MatrixHttpClient {
         evaluate_credential_response(status, body)
     }
 
+    /// GET /device.cgi/credential?action=get&type=6&user-id=
+    ///
+    /// Type 6 is the documented ARGO FACE display image. Type 5, the matching
+    /// template, is never requested. The body is kept only when it is a JPEG
+    /// or PNG. Any other body, including XML, is discarded and not logged.
+    pub async fn get_face_image(
+        &self,
+        host: &str,
+        port: u16,
+        username: &str,
+        password: &str,
+        matrix_user_id: &str,
+    ) -> Result<Option<Vec<u8>>, MatrixClientError> {
+        let url = build_cgi_get_url(
+            host,
+            port,
+            CREDENTIAL_PATH,
+            &[
+                ("action", "get"),
+                ("type", FACE_IMAGE_CREDENTIAL_TYPE),
+                ("user-id", matrix_user_id),
+            ],
+        )?;
+        let (status, body) = self
+            .exchange_bytes(url, username, password, REQUEST_TIMEOUT)
+            .await?;
+        if !status.is_success() {
+            return Ok(None);
+        }
+        Ok(face_display_image(&body))
+    }
+
     /// GET /device.cgi/card-read-write?action=read
     ///
     /// Direct card inspection. This does not enroll a user. The device holds
@@ -506,6 +543,21 @@ impl MatrixHttpClient {
         password: &str,
         timeout: Duration,
     ) -> Result<(StatusCode, String), MatrixClientError> {
+        let (status, bytes) = self
+            .exchange_bytes(url, username, password, timeout)
+            .await?;
+        Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    /// Same authentication as [`Self::exchange`], keeping the body bytes.
+    /// Face images are binary. Turning them into text would damage the picture.
+    async fn exchange_bytes(
+        &self,
+        url: Url,
+        username: &str,
+        password: &str,
+        timeout: Duration,
+    ) -> Result<(StatusCode, Vec<u8>), MatrixClientError> {
         let Some(identity) = auth_identity(&url, username) else {
             return Err(MatrixClientError::InvalidTarget);
         };
@@ -517,10 +569,10 @@ impl MatrixHttpClient {
             if response.status() != StatusCode::UNAUTHORIZED {
                 let status = response.status();
                 let body = response
-                    .text()
+                    .bytes()
                     .await
                     .map_err(|_| MatrixClientError::BadResponse)?;
-                return Ok((status, body));
+                return Ok((status, body.to_vec()));
             }
             self.clear_session(&identity);
             let challenge = www_authenticate(response.headers());
@@ -543,7 +595,7 @@ impl MatrixHttpClient {
         timeout: Duration,
         identity: &AuthIdentity,
         mut pending_challenge: Option<String>,
-    ) -> Result<(StatusCode, String), MatrixClientError> {
+    ) -> Result<(StatusCode, Vec<u8>), MatrixClientError> {
         let mut issued = None;
         let mut followups = 0u8;
         loop {
@@ -578,10 +630,10 @@ impl MatrixHttpClient {
                     self.store_session(identity, value.session);
                 }
                 let body = response
-                    .text()
+                    .bytes()
                     .await
                     .map_err(|_| MatrixClientError::BadResponse)?;
-                return Ok((status, body));
+                return Ok((status, body.to_vec()));
             }
             if followups >= MAX_AUTH_FOLLOWUPS {
                 return Err(MatrixClientError::AuthFailed);
@@ -902,6 +954,20 @@ fn evaluate_credential_response(
     }
 }
 
+/// Keep a credential body only when it is a JPEG or PNG display picture.
+pub(crate) fn face_display_image(body: &[u8]) -> Option<Vec<u8>> {
+    if body.len() < FACE_PHOTO_MIN_BYTES || body.len() > FACE_PHOTO_MAX_BYTES {
+        return None;
+    }
+    let jpeg = body.starts_with(&[0xFF, 0xD8, 0xFF]);
+    let png = body.starts_with(b"\x89PNG\r\n\x1a\n");
+    if jpeg || png {
+        Some(body.to_vec())
+    } else {
+        None
+    }
+}
+
 fn card_fields_present(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     lower.contains("card1") || lower.contains("card2")
@@ -1082,12 +1148,30 @@ mod tests {
     use super::{
         build_cgi_get_url, evaluate_basic_config_response, evaluate_count_response,
         evaluate_credential_response, evaluate_event_response, evaluate_matrix_response,
-        EventBatchQuery, MatrixClientError, MatrixHttpClient, BASIC_CONFIG_PATH, USERS_PATH,
+        face_display_image, EventBatchQuery, MatrixClientError, MatrixHttpClient,
+        BASIC_CONFIG_PATH, USERS_PATH,
     };
     use crate::matrix::client::response_codes::{FAILURE, REFERENCE_USER_ID_EXISTS, SUCCESS};
     use reqwest::StatusCode;
     use wiremock::matchers::{basic_auth, method, path, query_param};
     use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
+
+    #[test]
+    fn face_display_image_keeps_jpeg_and_png_only() {
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpeg.resize(40, 1);
+        assert_eq!(face_display_image(&jpeg).as_deref(), Some(jpeg.as_slice()));
+
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(40, 2);
+        assert_eq!(face_display_image(&png).as_deref(), Some(png.as_slice()));
+
+        assert!(face_display_image(b"<Response-Code>0</Response-Code>").is_none());
+        let mut huge = vec![0xFF, 0xD8, 0xFF];
+        huge.resize(1_048_577, 0);
+        assert!(face_display_image(&huge).is_none());
+        assert!(face_display_image(&[0xFF, 0xD8, 0xFF]).is_none());
+    }
 
     struct DigestAuthorization;
 

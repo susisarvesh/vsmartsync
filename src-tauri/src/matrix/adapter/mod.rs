@@ -323,6 +323,25 @@ impl MatrixAdapter {
         Ok(parse_card_credential(&body.body))
     }
 
+    /// Display picture for one device user (`credential` type 6).
+    ///
+    /// The face template (type 5) is not requested. A missing picture, an
+    /// unrecognized body, or a body that is not JPEG or PNG is `None`.
+    pub async fn get_face_image(
+        &self,
+        host: &str,
+        port: u16,
+        username: &str,
+        password: &str,
+        matrix_user_id: &str,
+    ) -> Result<Option<Vec<u8>>, MatrixAdapterError> {
+        let user_id = validate_user_id(matrix_user_id)?;
+        self.client
+            .get_face_image(host, port, username, password, user_id.as_str())
+            .await
+            .map_err(map_adapter_error)
+    }
+
     /// Basic config, reader config, and smart-card format.
     ///
     /// A missing smart-card format does not fail the read. Format is not changed.
@@ -738,6 +757,50 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn enrollment_capabilities_send_only_documented_gets() {
+        let server = MockServer::start().await;
+        let body = "<COSEC_API><Response-Code>0</Response-Code></COSEC_API>";
+        for document in ["device-basic-config", "reader-config", "enroll-options"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/device.cgi/{document}")))
+                .and(query_param("action", "get"))
+                .and(basic_auth("admin", "secret"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/device.cgi/{document}")))
+                .respond_with(
+                    ResponseTemplate::new(401)
+                        .insert_header("WWW-Authenticate", "Basic realm=\"device\""),
+                )
+                .with_priority(2)
+                .mount(&server)
+                .await;
+        }
+
+        let adapter = MatrixAdapter::new().unwrap();
+        adapter
+            .enrollment_capabilities("127.0.0.1", server.address().port(), "admin", "secret")
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let authenticated: Vec<_> = requests
+            .iter()
+            .filter(|request| request.headers.get("authorization").is_some())
+            .collect();
+        assert_eq!(authenticated.len(), 3);
+        for request in authenticated {
+            let query = request.url.query().expect("query");
+            assert!(query.contains("action=get"), "{query}");
+            assert!(!query.contains("action=set"), "{query}");
+            assert!(!query.contains("action=enroll"), "{query}");
+            assert!(!query.contains("action=delete"), "{query}");
+        }
+    }
+
     #[test]
     fn pin_allows_blank_clear_and_digit_bounds() {
         assert_eq!(validate_user_pin("").unwrap(), "");
@@ -902,5 +965,82 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, MatrixAdapterError::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn face_image_reads_credential_type_six_and_keeps_jpeg() {
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpeg.resize(64, 0);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/device.cgi/credential"))
+            .and(query_param("action", "get"))
+            .and(query_param("type", "6"))
+            .and(query_param("user-id", "VS000001"))
+            .and(basic_auth("admin", "secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(jpeg.clone()))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/device.cgi/credential"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .insert_header("WWW-Authenticate", "Basic realm=\"device\""),
+            )
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        let adapter = MatrixAdapter::new().unwrap();
+        let image = adapter
+            .get_face_image(
+                "127.0.0.1",
+                server.address().port(),
+                "admin",
+                "secret",
+                "VS000001",
+            )
+            .await
+            .unwrap();
+        assert_eq!(image.as_deref(), Some(jpeg.as_slice()));
+    }
+
+    #[tokio::test]
+    async fn face_image_discards_a_non_picture_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/device.cgi/credential"))
+            .and(query_param("type", "6"))
+            .and(basic_auth("admin", "secret"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<Response-Code>0</Response-Code><card1>123</card1>"),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/device.cgi/credential"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .insert_header("WWW-Authenticate", "Basic realm=\"device\""),
+            )
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        let adapter = MatrixAdapter::new().unwrap();
+        let image = adapter
+            .get_face_image(
+                "127.0.0.1",
+                server.address().port(),
+                "admin",
+                "secret",
+                "VS000001",
+            )
+            .await
+            .unwrap();
+        assert!(image.is_none());
     }
 }

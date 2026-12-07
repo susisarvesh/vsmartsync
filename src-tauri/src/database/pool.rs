@@ -32,7 +32,15 @@ impl DatabaseError {
                     || db.constraint() == Some("device_users_device_matrix_user_unique")
                     || db.constraint() == Some("device_users_device_matrix_ref_unique")
                     || db.constraint() == Some("user_devices_pair_unique")
+                    || db.constraint() == Some("sync_jobs_active_user_operation_unique")
             }
+            _ => false,
+        }
+    }
+
+    pub fn is_check_violation(&self) -> bool {
+        match self {
+            Self::Query(sqlx::Error::Database(db)) => db.code().as_deref() == Some("23514"),
             _ => false,
         }
     }

@@ -10,6 +10,7 @@ const DEVICE_COLUMNS: &str = "
     password_ciphertext, status, connection_status, last_seen_at, created_at, updated_at
 ";
 
+#[derive(Clone)]
 pub struct DeviceRepository {
     pool: DbPool,
 }

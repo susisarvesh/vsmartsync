@@ -25,6 +25,9 @@ pub use session::{
 
 mod hardware;
 
+#[cfg(test)]
+mod hardware_live;
+
 pub use hardware::{
     card_reader_status, device_enrollment_options, enroll_on_device, execute_device_enrollment,
     prepare_device_enrollment, read_card, test_card, PreparedEnrollment,
@@ -137,6 +140,19 @@ pub enum EnrollmentError {
     NotCaptured,
     #[error("ENROLLMENT_DEVICE_BUSY")]
     DeviceBusy,
+    /// A `set_user` job can still write this person, or a finished job is not
+    /// backed by `provisioned_at`. Capture does not send a second `users?action=set`.
+    #[error("ENROLLMENT_SYNC_JOB")]
+    SyncJob,
+    /// `deletion_started_at` is set. Capture does not call the device.
+    #[error("ENROLLMENT_DELETION_IN_PROGRESS")]
+    DeletionInProgress,
+    /// Another unexpired provision or delete lease owns this person.
+    #[error("ENROLLMENT_MATRIX_OPERATION_BUSY")]
+    MatrixOperationBusy,
+    /// This capture no longer owns the provision lease.
+    #[error("ENROLLMENT_MATRIX_OPERATION_STALE")]
+    MatrixOperationStale,
     #[error("ENROLLMENT_PERSISTENCE_FAILED")]
     PersistenceFailed,
     #[error("ENROLLMENT_SESSION_NOT_FOUND")]

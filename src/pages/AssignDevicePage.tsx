@@ -23,6 +23,7 @@ import {
   useUsersQuery,
 } from "@/hooks/useUsers";
 import { usePagedItems } from "@/lib/paging";
+import { syncResultNotices } from "@/lib/syncResult";
 import { syncErrorMessage, type SyncUsersResult } from "@/services/sync";
 
 type AssignDevicePageProps = {
@@ -164,19 +165,16 @@ export function AssignDevicePage({ enabled, focusUserId = null }: AssignDevicePa
   }
 
   function reportSync(result: SyncUsersResult, deviceName: string) {
-    if (result.synced.length > 0) {
-      toast({
-        title: "Users added on the device",
-        description: `${result.synced.length} added on ${deviceName}.`,
-        variant: "success",
-      });
-    }
-    if (result.failed.length > 0) {
-      toast({
-        title: "Some users were not added on the device",
-        description: syncErrorMessage(result.failed[0]?.code ?? ""),
-        variant: "destructive",
-      });
+    for (const notice of syncResultNotices(
+      {
+        synced: result.synced.length,
+        queued: result.queued.length,
+        failedCode: result.failed[0]?.code ?? null,
+      },
+      deviceName,
+      syncErrorMessage,
+    )) {
+      toast(notice);
     }
   }
 
@@ -195,7 +193,7 @@ export function AssignDevicePage({ enabled, focusUserId = null }: AssignDevicePa
   return (
     <div>
       <PageHeader
-        description="Choose a device and the imported people. Assign sends their ID and reference id to that device. Enroll on reader captures a card or face."
+        description="Choose a device and the imported people. Assign queues their ID for that device. A person is on the device only after sync confirms the add. Enroll on reader captures a card or face."
         action={
           <div className="flex flex-wrap gap-2">
             <Button

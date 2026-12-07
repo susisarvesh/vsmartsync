@@ -17,6 +17,7 @@ pub struct EnrollmentListQuery {
     pub offset: Option<i64>,
 }
 
+#[derive(Clone)]
 pub struct EnrollmentRepository {
     pool: DbPool,
 }

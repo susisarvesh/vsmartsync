@@ -6,7 +6,8 @@
 use crate::common::{app_info, AppInfo, DevicePasswordVault, SecretVault};
 use crate::database::repositories::{
     AccessEventRepository, CredentialRepository, DeviceRepository, DeviceUserRepository,
-    EnrollmentRepository, EnrollmentSessionRepository, UserDeviceRepository, UserRepository,
+    EnrollmentRepository, EnrollmentSessionRepository, SyncJobRepository, UserDeviceRepository,
+    UserRepository,
 };
 use crate::database::{
     accept_privacy, provision, setup_status, DatabaseRuntime, DatabaseStatus, SetupStatus,
@@ -20,9 +21,11 @@ use crate::domains::enrollments::{
 use crate::domains::events::{
     self, AccessEvent, EventError, FetchDeviceEventsResult, PollStatus, PollTracker,
 };
-use crate::domains::synchronization::{self, SyncError, SyncUsersResult};
+use crate::domains::synchronization::{
+    self, RetriedSyncJob, SyncError, SyncRetryError, SyncUsersResult,
+};
 use crate::domains::user_devices::{self, UserDeviceAssignment, UserDeviceError, UserOnDevice};
-use crate::domains::users::{self, ImportUsersResult, User, UserError};
+use crate::domains::users::{self, ImportUsersResult, User, UserError, UserFacePhoto};
 use crate::matrix::MatrixRuntime;
 use uuid::Uuid;
 
@@ -131,6 +134,19 @@ pub async fn register_user(
     .map_err(user_error_to_command)
 }
 
+/// Display picture for one open person. The people list does not include it.
+#[tauri::command]
+pub async fn get_user_face_photo(
+    runtime: tauri::State<'_, DatabaseRuntime>,
+    id: Uuid,
+) -> Result<Option<UserFacePhoto>, String> {
+    tracing::info!(command = "get_user_face_photo", user_id = %id, "frontend invoked rust");
+    let repo = users_repo(&runtime)?;
+    users::face_photo(&repo, id)
+        .await
+        .map_err(user_error_to_command)
+}
+
 #[tauri::command]
 pub async fn list_users(runtime: tauri::State<'_, DatabaseRuntime>) -> Result<Vec<User>, String> {
     tracing::info!(command = "list_users", "frontend invoked rust");
@@ -179,6 +195,7 @@ pub async fn delete_user(
     let credentials = credentials_repo(&runtime)?;
     let enrollments = enrollments_repo(&runtime)?;
     let sessions = enrollment_sessions_repo(&runtime)?;
+    let jobs = sync_jobs_repo(&runtime)?;
     let vault = DevicePasswordVault::open().map_err(secret_error_to_command)?;
     let matrix = matrix_runtime
         .adapter()
@@ -191,6 +208,7 @@ pub async fn delete_user(
         &credentials,
         &enrollments,
         &sessions,
+        &jobs,
         &vault,
         &matrix,
         id,
@@ -282,7 +300,6 @@ pub async fn remove_user_device(
 #[tauri::command]
 pub async fn sync_assigned_users(
     runtime: tauri::State<'_, DatabaseRuntime>,
-    matrix_runtime: tauri::State<'_, MatrixRuntime>,
     device_id: Uuid,
     user_ids: Vec<Uuid>,
 ) -> Result<SyncUsersResult, String> {
@@ -296,22 +313,63 @@ pub async fn sync_assigned_users(
     let devices = devices_repo(&runtime)?;
     let assignments = user_devices_repo(&runtime)?;
     let mappings = device_users_repo(&runtime)?;
+    let enrollments = enrollments_repo(&runtime)?;
+    let credentials = credentials_repo(&runtime)?;
+    let jobs = sync_jobs_repo(&runtime)?;
     let vault = DevicePasswordVault::open().map_err(secret_error_to_command)?;
-    let matrix = matrix_runtime
-        .adapter()
-        .ok_or_else(|| "MATRIX_UNREACHABLE".to_string())?;
     synchronization::sync_assigned_users(
         &users,
         &devices,
         &assignments,
         &mappings,
+        &enrollments,
+        &credentials,
+        &jobs,
         &vault,
-        &matrix,
         device_id,
         &user_ids,
     )
     .await
     .map_err(sync_error_to_command)
+}
+
+/// Requeue one failed sync job on the same row.
+///
+/// Auth: local operator command, same as `sync_assigned_users`. Application
+/// login is not implemented, so this does not accept a role or session from
+/// the UI. Stored: the existing job returns to `pending` and its claim
+/// generation increases. Audit: a structured log of the job, device, user,
+/// and operation. There is no audit table. The worker performs any Matrix
+/// write later. A previous timeout is not treated as proof the device
+/// rejected the write.
+#[tauri::command]
+pub async fn retry_sync_job(
+    runtime: tauri::State<'_, DatabaseRuntime>,
+    job_id: Uuid,
+) -> Result<RetriedSyncJob, String> {
+    tracing::info!(command = "retry_sync_job", job_id = %job_id, "frontend invoked rust");
+    let users = users_repo(&runtime)?;
+    let devices = devices_repo(&runtime)?;
+    let assignments = user_devices_repo(&runtime)?;
+    let mappings = device_users_repo(&runtime)?;
+    let enrollments = enrollments_repo(&runtime)?;
+    let credentials = credentials_repo(&runtime)?;
+    let jobs = sync_jobs_repo(&runtime)?;
+    let vault = DevicePasswordVault::open().map_err(secret_error_to_command)?;
+    synchronization::retry_sync_job(
+        &jobs,
+        &users,
+        &devices,
+        &assignments,
+        &mappings,
+        &enrollments,
+        &credentials,
+        &vault,
+        job_id,
+        chrono::Utc::now(),
+    )
+    .await
+    .map_err(retry_error_to_command)
 }
 
 #[tauri::command]
@@ -1000,6 +1058,13 @@ fn enrollment_pool(runtime: &DatabaseRuntime) -> Result<crate::database::DbPool,
         .ok_or_else(|| enrollment_error_to_command(EnrollmentError::Unavailable))
 }
 
+fn sync_jobs_repo(runtime: &DatabaseRuntime) -> Result<SyncJobRepository, String> {
+    let pool = runtime
+        .pool()
+        .ok_or_else(|| sync_error_to_command(SyncError::Unavailable))?;
+    Ok(SyncJobRepository::new(pool))
+}
+
 fn enrollments_repo(runtime: &DatabaseRuntime) -> Result<EnrollmentRepository, String> {
     let pool = runtime
         .pool()
@@ -1008,6 +1073,10 @@ fn enrollments_repo(runtime: &DatabaseRuntime) -> Result<EnrollmentRepository, S
 }
 
 fn sync_error_to_command(error: SyncError) -> String {
+    error.to_string()
+}
+
+fn retry_error_to_command(error: SyncRetryError) -> String {
     error.to_string()
 }
 
@@ -1049,8 +1118,8 @@ fn credential_secret_error(error: crate::common::SecretError) -> String {
 mod tests {
     use super::{
         credential_error_to_command, credential_secret_error, device_error_to_command,
-        enrollment_error_to_command, get_app_info, secret_error_to_command, sync_error_to_command,
-        user_device_error_to_command, user_error_to_command,
+        enrollment_error_to_command, get_app_info, retry_error_to_command, secret_error_to_command,
+        sync_error_to_command, user_device_error_to_command, user_error_to_command,
     };
     use crate::common::AppInfo;
     use crate::domains::credentials::{
@@ -1058,7 +1127,7 @@ mod tests {
     };
     use crate::domains::devices::{ConnectionStatus, Device, DeviceError, DeviceStatus};
     use crate::domains::enrollments::EnrollmentError;
-    use crate::domains::synchronization::SyncError;
+    use crate::domains::synchronization::{SyncError, SyncRetryError};
     use crate::domains::user_devices::UserDeviceError;
     use crate::domains::users::UserError;
     use chrono::Utc;
@@ -1078,6 +1147,14 @@ mod tests {
         assert_eq!(
             user_error_to_command(UserError::Unavailable),
             "DATABASE_UNAVAILABLE"
+        );
+        assert_eq!(
+            user_error_to_command(UserError::MatrixOperationBusy),
+            "USER_MATRIX_OPERATION_BUSY"
+        );
+        assert_eq!(
+            user_error_to_command(UserError::MatrixOperationStale),
+            "USER_MATRIX_OPERATION_STALE"
         );
         assert_eq!(
             user_error_to_command(UserError::InvalidId),
@@ -1137,6 +1214,18 @@ mod tests {
         assert_eq!(message, "DATABASE_UNAVAILABLE");
         assert!(!message.contains("postgres://"));
         assert!(!message.to_lowercase().contains("password"));
+        assert_eq!(
+            retry_error_to_command(SyncRetryError::NotFailed),
+            "SYNC_JOB_NOT_FAILED"
+        );
+        assert_eq!(
+            retry_error_to_command(SyncRetryError::Unsupported),
+            "SYNC_OPERATION_UNSUPPORTED"
+        );
+        let retry = retry_error_to_command(SyncRetryError::Unavailable);
+        assert_eq!(retry, "DATABASE_UNAVAILABLE");
+        assert!(!retry.contains("91827364"));
+        assert!(!retry.to_lowercase().contains("password"));
     }
 
     #[test]
@@ -1212,6 +1301,18 @@ mod tests {
         assert_eq!(
             enrollment_error_to_command(EnrollmentError::DeviceNotFound),
             "DEVICE_NOT_FOUND"
+        );
+        assert_eq!(
+            enrollment_error_to_command(EnrollmentError::DeletionInProgress),
+            "ENROLLMENT_DELETION_IN_PROGRESS"
+        );
+        assert_eq!(
+            enrollment_error_to_command(EnrollmentError::MatrixOperationBusy),
+            "ENROLLMENT_MATRIX_OPERATION_BUSY"
+        );
+        assert_eq!(
+            enrollment_error_to_command(EnrollmentError::MatrixOperationStale),
+            "ENROLLMENT_MATRIX_OPERATION_STALE"
         );
     }
 

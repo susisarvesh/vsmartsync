@@ -5,6 +5,8 @@ use crate::database::models::{
     CredentialWriteRecord, EnrollmentSessionRecord, EnrollmentSessionWriteRecord,
     EnrollmentWriteRecord,
 };
+use crate::database::repositories::users::require_provision_lease;
+use crate::database::repositories::MatrixOperationLeaseError;
 use crate::database::{DatabaseError, DbPool};
 
 const SESSION_COLUMNS: &str = r#"
@@ -237,6 +239,83 @@ impl EnrollmentSessionRepository {
         Ok(FinishCapture::Saved(enrollment.id))
     }
 
+    /// Same save as [`Self::finish_capture`], after this provision generation is locked.
+    ///
+    /// The user row is locked before the session. A mismatch commits nothing:
+    /// no credential, no enrollment, and no success status.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_capture_for_provision_lease(
+        &self,
+        user_id: Uuid,
+        generation: i64,
+        session_id: Uuid,
+        credential: &CredentialWriteRecord,
+        enrollment: &EnrollmentWriteRecord,
+        card_type: Option<&str>,
+        identifier_type: Option<&str>,
+        identifier_unavailable: bool,
+        updated_at: DateTime<Utc>,
+        face: Option<(&CredentialWriteRecord, &EnrollmentWriteRecord)>,
+    ) -> Result<FinishCapture, MatrixOperationLeaseError> {
+        let mut tx = self.pool.begin().await.map_err(capture_database)?;
+        if let Err(error) = require_provision_lease(&mut tx, user_id, generation).await {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+        let status = sqlx::query_scalar::<_, String>(
+            "SELECT status FROM enrollment_sessions WHERE id = $1 FOR UPDATE",
+        )
+        .bind(session_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(capture_database)?;
+        if !status.as_deref().is_some_and(session_is_open) {
+            tx.rollback().await.map_err(capture_database)?;
+            return Ok(FinishCapture::Skipped);
+        }
+
+        insert_credential(&mut tx, credential)
+            .await
+            .map_err(MatrixOperationLeaseError::Database)?;
+        insert_enrollment(&mut tx, enrollment)
+            .await
+            .map_err(MatrixOperationLeaseError::Database)?;
+        if let Some((face_credential, face_enrollment)) = face {
+            insert_credential(&mut tx, face_credential)
+                .await
+                .map_err(MatrixOperationLeaseError::Database)?;
+            insert_enrollment(&mut tx, face_enrollment)
+                .await
+                .map_err(MatrixOperationLeaseError::Database)?;
+        }
+        sqlx::query(
+            r#"
+            UPDATE enrollment_sessions
+            SET
+                status = 'success',
+                credential_id = $2,
+                error_code = NULL,
+                card_type = $3,
+                identifier_type = $4,
+                identifier_unavailable = $5,
+                completed_at = $6,
+                updated_at = $6
+            WHERE id = $1
+            "#,
+        )
+        .bind(session_id)
+        .bind(credential.id)
+        .bind(card_type)
+        .bind(identifier_type)
+        .bind(identifier_unavailable)
+        .bind(updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(capture_database)?;
+        tx.commit().await.map_err(capture_database)?;
+        Ok(FinishCapture::Saved(enrollment.id))
+    }
+
     pub async fn delete_for_user(&self, user_id: Uuid) -> Result<(), DatabaseError> {
         sqlx::query("DELETE FROM enrollment_sessions WHERE user_id = $1")
             .bind(user_id)
@@ -245,6 +324,10 @@ impl EnrollmentSessionRepository {
             .map_err(DatabaseError::Query)?;
         Ok(())
     }
+}
+
+fn capture_database(error: sqlx::Error) -> MatrixOperationLeaseError {
+    MatrixOperationLeaseError::Database(DatabaseError::Query(error))
 }
 
 fn session_is_open(status: &str) -> bool {

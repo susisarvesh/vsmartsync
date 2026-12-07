@@ -94,6 +94,35 @@ impl UserDeviceRepository {
             .map_err(DatabaseError::Query)
     }
 
+    /// One page of assigned user ids for a device, ordered by user id.
+    ///
+    /// The UI list stays capped. Callers that must see every assignment pass
+    /// an offset and continue while a full page comes back.
+    pub async fn list_assigned_user_ids(
+        &self,
+        device_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Uuid>, DatabaseError> {
+        let limit = limit.clamp(1, USER_DEVICE_LIST_LIMIT);
+        let offset = offset.max(0);
+        sqlx::query_scalar::<_, Uuid>(
+            r#"
+            SELECT user_id
+            FROM user_devices
+            WHERE device_id = $1
+            ORDER BY user_id
+            LIMIT $2 OFFSET $3
+            "#,
+        )
+        .bind(device_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(DatabaseError::Query)
+    }
+
     pub async fn assigned_user_ids(
         &self,
         device_id: Uuid,

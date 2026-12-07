@@ -22,7 +22,7 @@ Top bar
 Sidebar (only modules that exist) | Main content
 ```
 
-Today navigation is **Dashboard**, **Users**, **Assign to device**, **Devices**, and **Credentials**. Enrollment sits inside Credentials: a credential belongs to a user and to the device it was enrolled on. Assign to device picks a device, assigns selected users, and adds those users on the COSEC device. Do not add Audit or Settings until those domains exist.
+Today navigation is **Dashboard**, **Users**, **Assign to device**, **Devices**, and **Credentials**. Enrollment sits inside Credentials: a credential belongs to a user and to the device it was enrolled on. Assign to device picks a device, assigns selected users, and queues them for the COSEC device. The page may say a user is on the device only when provisioning is confirmed. Do not add Audit or Settings until those domains exist.
 
 ## Page pattern
 

@@ -5,13 +5,53 @@ use crate::database::models::UserRecord;
 use crate::database::repositories::UserRepository;
 use crate::database::DatabaseError;
 
-use super::{activate, deactivate, new_user, update_username, User, UserError, UserStatus};
+use super::{
+    activate, deactivate, display_photo_type, new_user, update_username, User, UserError,
+    UserFacePhoto, UserStatus,
+};
 
 pub async fn create_user(repo: &UserRepository, username: &str) -> Result<User, UserError> {
     let user = new_user(username, Uuid::new_v4(), Utc::now())?;
     repo.insert(&to_record(&user)).await.map_err(map_db_error)?;
     tracing::info!(user_id = %user.id, command = "create_user", "created user");
     Ok(user)
+}
+
+/// Keep a display picture on this person. Anything that is not JPEG or PNG is ignored.
+pub async fn save_face_photo(
+    repo: &UserRepository,
+    id: Uuid,
+    image: &[u8],
+) -> Result<bool, UserError> {
+    if display_photo_type(image).is_none() {
+        return Ok(false);
+    }
+    let saved = repo
+        .save_face_photo(id, image)
+        .await
+        .map_err(map_db_error)?;
+    if saved {
+        tracing::info!(user_id = %id, bytes = image.len(), "face photo saved");
+    }
+    Ok(saved)
+}
+
+/// Picture for one open person record. List queries do not load it.
+pub async fn face_photo(
+    repo: &UserRepository,
+    id: Uuid,
+) -> Result<Option<UserFacePhoto>, UserError> {
+    let Some(bytes) = repo.face_photo(id).await.map_err(map_db_error)? else {
+        return Ok(None);
+    };
+    let Some(content_type) = display_photo_type(&bytes) else {
+        tracing::warn!(user_id = %id, "stored face photo was not a picture");
+        return Ok(None);
+    };
+    Ok(Some(UserFacePhoto {
+        content_type: content_type.to_string(),
+        bytes,
+    }))
 }
 
 pub async fn list_users(repo: &UserRepository) -> Result<Vec<User>, UserError> {

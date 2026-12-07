@@ -20,6 +20,11 @@ export type UserDeviceAssignment = {
   createdAt: string;
 };
 
+export type UserFacePhoto = {
+  contentType: string;
+  bytes: number[];
+};
+
 export type User = {
   id: string;
   username: string;
